@@ -1,4 +1,6 @@
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use ureq::tls::TlsConfig;
@@ -19,11 +21,17 @@ struct Resource {
     storage: Option<String>,
     vmid: Option<u64>,
     status: Option<String>,
+    uptime: Option<u64>,
     cpu: Option<f64>,
+    maxcpu: Option<f64>,
     mem: Option<f64>,
     maxmem: Option<f64>,
     disk: Option<f64>,
     maxdisk: Option<f64>,
+    netin: Option<f64>,
+    netout: Option<f64>,
+    diskread: Option<f64>,
+    diskwrite: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +50,15 @@ impl Node {
     }
 }
 
+/// Bytes per second since the previous poll.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Rates {
+    pub net_in: f64,
+    pub net_out: f64,
+    pub disk_read: f64,
+    pub disk_write: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Guest {
     pub vmid: u64,
@@ -49,9 +66,22 @@ pub struct Guest {
     /// "qemu" or "lxc"
     pub kind: String,
     pub running: bool,
+    pub uptime: u64,
     pub cpu: f64,
+    pub cores: f64,
     pub mem: f64,
     pub maxmem: f64,
+    /// Used disk. Zero for VMs: PVE cannot see inside the guest disk.
+    pub disk: f64,
+    pub maxdisk: f64,
+    /// `None` on the first poll or after a counter reset.
+    pub rates: Option<Rates>,
+}
+
+impl Guest {
+    pub fn mem_frac(&self) -> f64 {
+        frac(self.mem, self.maxmem)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -82,10 +112,34 @@ fn frac(used: f64, total: f64) -> f64 {
     }
 }
 
+/// Cumulative counters from one poll, used to derive rates on the next.
+#[derive(Clone, Copy)]
+struct Counters {
+    net_in: f64,
+    net_out: f64,
+    disk_read: f64,
+    disk_write: f64,
+}
+
+impl Counters {
+    fn rates_since(self, prev: Counters, secs: f64) -> Option<Rates> {
+        let d = |now: f64, old: f64| {
+            if now >= old { Some((now - old) / secs) } else { None }
+        };
+        Some(Rates {
+            net_in: d(self.net_in, prev.net_in)?,
+            net_out: d(self.net_out, prev.net_out)?,
+            disk_read: d(self.disk_read, prev.disk_read)?,
+            disk_write: d(self.disk_write, prev.disk_write)?,
+        })
+    }
+}
+
 pub struct Client {
     agent: ureq::Agent,
     url: String,
     auth: String,
+    prev: Mutex<Option<(Instant, HashMap<u64, Counters>)>>,
 }
 
 impl Client {
@@ -103,6 +157,7 @@ impl Client {
                 cfg.host, cfg.port
             ),
             auth: format!("PVEAPIToken={}={}", cfg.token_id, cfg.token_secret),
+            prev: Mutex::new(None),
         }
     }
 
@@ -116,10 +171,15 @@ impl Client {
             .body_mut()
             .read_json()
             .map_err(|e| e.to_string())?;
+        let now = Instant::now();
+
+        let mut prev_guard = self.prev.lock().map_err(|e| e.to_string())?;
+        let prev = prev_guard.take();
 
         let mut node = None;
         let mut guests = Vec::new();
         let mut storages = Vec::new();
+        let mut counters = HashMap::new();
 
         for r in env.data {
             match r.kind.as_str() {
@@ -132,15 +192,40 @@ impl Client {
                         maxmem: r.maxmem.unwrap_or(0.0),
                     });
                 }
-                "qemu" | "lxc" => guests.push(Guest {
-                    vmid: r.vmid.unwrap_or(0),
-                    name: r.name.unwrap_or_else(|| "?".into()),
-                    kind: r.kind,
-                    running: r.status.as_deref() == Some("running"),
-                    cpu: r.cpu.unwrap_or(0.0),
-                    mem: r.mem.unwrap_or(0.0),
-                    maxmem: r.maxmem.unwrap_or(0.0),
-                }),
+                "qemu" | "lxc" => {
+                    let vmid = r.vmid.unwrap_or(0);
+                    let running = r.status.as_deref() == Some("running");
+                    let cur = Counters {
+                        net_in: r.netin.unwrap_or(0.0),
+                        net_out: r.netout.unwrap_or(0.0),
+                        disk_read: r.diskread.unwrap_or(0.0),
+                        disk_write: r.diskwrite.unwrap_or(0.0),
+                    };
+                    let rates = if running {
+                        prev.as_ref().and_then(|(t, map)| {
+                            let secs = now.duration_since(*t).as_secs_f64();
+                            let old = map.get(&vmid)?;
+                            if secs > 0.0 { cur.rates_since(*old, secs) } else { None }
+                        })
+                    } else {
+                        None
+                    };
+                    counters.insert(vmid, cur);
+                    guests.push(Guest {
+                        vmid,
+                        name: r.name.unwrap_or_else(|| "?".into()),
+                        kind: r.kind,
+                        running,
+                        uptime: r.uptime.unwrap_or(0),
+                        cpu: r.cpu.unwrap_or(0.0),
+                        cores: r.maxcpu.unwrap_or(0.0),
+                        mem: r.mem.unwrap_or(0.0),
+                        maxmem: r.maxmem.unwrap_or(0.0),
+                        disk: r.disk.unwrap_or(0.0),
+                        maxdisk: r.maxdisk.unwrap_or(0.0),
+                        rates,
+                    });
+                }
                 "storage" => storages.push(Storage {
                     name: r.storage.unwrap_or_else(|| "?".into()),
                     used: r.disk.unwrap_or(0.0),
@@ -150,6 +235,7 @@ impl Client {
             }
         }
 
+        *prev_guard = Some((now, counters));
         guests.sort_by_key(|g| g.vmid);
         let node = node.ok_or("no node in cluster/resources (token lacks Sys.Audit?)")?;
         Ok(Snapshot {

@@ -16,7 +16,7 @@ use ksni::menu::{MenuItem, StandardItem, SubMenu};
 use ksni::{Icon, ToolTip};
 
 use crate::config::Config;
-use crate::pve::{Client, Snapshot};
+use crate::pve::{Client, Guest, Snapshot};
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
@@ -59,6 +59,103 @@ fn info(text: String) -> MenuItem<PveTray> {
     .into()
 }
 
+fn fmt_rate(bytes_per_sec: f64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    if bytes_per_sec >= MIB {
+        format!("{:.1} MiB/s", bytes_per_sec / MIB)
+    } else if bytes_per_sec >= KIB {
+        format!("{:.0} KiB/s", bytes_per_sec / KIB)
+    } else {
+        format!("{:.0} B/s", bytes_per_sec)
+    }
+}
+
+fn fmt_uptime(secs: u64) -> String {
+    let (d, h, m) = (secs / 86_400, secs % 86_400 / 3_600, secs % 3_600 / 60);
+    match (d, h) {
+        (0, 0) => format!("{m}m"),
+        (0, _) => format!("{h}h {m}m"),
+        _ => format!("{d}d {h}h"),
+    }
+}
+
+/// One-line summary used for the guest menu entry and the tooltip.
+fn guest_line(g: &Guest) -> String {
+    if g.running {
+        format!(
+            "\u{25B6} {} [{} {}]  CPU {:.0}%  RAM {:.0}%",
+            g.name,
+            g.kind,
+            g.vmid,
+            g.cpu * 100.0,
+            g.mem_frac() * 100.0,
+        )
+    } else {
+        format!("\u{25A0} {} [{} {}]  stopped", g.name, g.kind, g.vmid)
+    }
+}
+
+/// Top-level menu entry for a guest, with its details in a submenu.
+fn guest_entry(g: &Guest) -> MenuItem<PveTray> {
+    let kind = if g.kind == "lxc" { "LXC container" } else { "QEMU VM" };
+    let mut d = vec![info(format!("{kind}  ID {}", g.vmid))];
+
+    if g.running {
+        d.push(info(format!("Status  running, up {}", fmt_uptime(g.uptime))));
+        d.push(info(format!(
+            "CPU  {:.1}% of {:.0} cores",
+            g.cpu * 100.0,
+            g.cores
+        )));
+        d.push(info(format!(
+            "RAM  {:.1} / {:.1} GiB ({:.0}%)",
+            g.mem / GIB,
+            g.maxmem / GIB,
+            g.mem_frac() * 100.0
+        )));
+    } else {
+        d.push(info("Status  stopped".into()));
+        d.push(info(format!("RAM  {:.1} GiB allocated", g.maxmem / GIB)));
+    }
+
+    if g.disk > 0.0 && g.maxdisk > 0.0 {
+        d.push(info(format!(
+            "Disk  {:.1} / {:.1} GiB ({:.0}%)",
+            g.disk / GIB,
+            g.maxdisk / GIB,
+            g.disk / g.maxdisk * 100.0
+        )));
+    } else if g.maxdisk > 0.0 {
+        d.push(info(format!("Disk  {:.0} GiB allocated", g.maxdisk / GIB)));
+    }
+
+    if g.running {
+        match g.rates {
+            Some(r) => {
+                d.push(info(format!(
+                    "Network  \u{2193} {}  \u{2191} {}",
+                    fmt_rate(r.net_in),
+                    fmt_rate(r.net_out)
+                )));
+                d.push(info(format!(
+                    "Disk I/O  read {}  write {}",
+                    fmt_rate(r.disk_read),
+                    fmt_rate(r.disk_write)
+                )));
+            }
+            None => d.push(info("Network and disk I/O  measuring...".into())),
+        }
+    }
+
+    SubMenu {
+        label: label(guest_line(g)),
+        submenu: d,
+        ..Default::default()
+    }
+    .into()
+}
+
 impl ksni::Tray for PveTray {
     fn id(&self) -> String {
         env!("CARGO_PKG_NAME").into()
@@ -83,15 +180,20 @@ impl ksni::Tray for PveTray {
     fn tool_tip(&self) -> ToolTip {
         let description = match (&self.error, &self.snap) {
             (Some(e), _) => format!("Offline: {e}"),
-            (None, Some(s)) => format!(
-                "CPU {:.0}%\nRAM {:.1} / {:.1} GiB ({:.0}%)\nGuests running {}/{}",
-                s.node.cpu * 100.0,
-                s.node.mem / GIB,
-                s.node.maxmem / GIB,
-                s.node.mem_frac() * 100.0,
-                s.guests.iter().filter(|g| g.running).count(),
-                s.guests.len(),
-            ),
+            (None, Some(s)) => {
+                let mut t = format!(
+                    "Node  CPU {:.0}%  RAM {:.1} / {:.1} GiB ({:.0}%)",
+                    s.node.cpu * 100.0,
+                    s.node.mem / GIB,
+                    s.node.maxmem / GIB,
+                    s.node.mem_frac() * 100.0,
+                );
+                for g in &s.guests {
+                    t.push('\n');
+                    t.push_str(&guest_line(g));
+                }
+                t
+            }
             (None, None) => "Waiting for first poll".into(),
         };
         ToolTip {
@@ -125,34 +227,8 @@ impl ksni::Tray for PveTray {
 
                 let running = s.guests.iter().filter(|g| g.running).count();
                 m.push(MenuItem::Separator);
-                m.push(
-                    SubMenu {
-                        label: format!("Guests ({running}/{} running)", s.guests.len()),
-                        submenu: s
-                            .guests
-                            .iter()
-                            .map(|g| {
-                                let mark = if g.running { "\u{25B6}" } else { "\u{25A0}" };
-                                let text = if g.running {
-                                    format!(
-                                        "{mark} {} [{} {}]  CPU {:.0}%  RAM {:.1}/{:.1} GiB",
-                                        g.name,
-                                        g.kind,
-                                        g.vmid,
-                                        g.cpu * 100.0,
-                                        g.mem / GIB,
-                                        g.maxmem / GIB,
-                                    )
-                                } else {
-                                    format!("{mark} {} [{} {}]  stopped", g.name, g.kind, g.vmid)
-                                };
-                                info(text)
-                            })
-                            .collect(),
-                        ..Default::default()
-                    }
-                    .into(),
-                );
+                m.push(info(format!("Guests ({running}/{} running)", s.guests.len())));
+                m.extend(s.guests.iter().map(guest_entry));
                 m.push(
                     SubMenu {
                         label: "Storage".into(),
