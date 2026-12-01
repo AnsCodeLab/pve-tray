@@ -2,6 +2,8 @@
 
 KDE Plasma (StatusNotifierItem) system tray indicator for Proxmox VE, written in Rust.
 
+![pve-tray menu: node stats, guest list and a guest detail submenu](docs/screenshot.png)
+
 - Icon: two bars, node CPU (left) and RAM (right). Green below the warn threshold, amber above it, red at 95%+. A red cross means the host is unreachable.
 - Tooltip: node CPU and RAM, plus one line per VM and container (state, CPU, RAM).
 - Menu: node stats, then every VM and container as its own entry. Each opens a detail list: type and ID, uptime, CPU and cores, RAM, disk, network and disk I/O rates (computed between polls). Also storage usage, open web UI, refresh, quit.
