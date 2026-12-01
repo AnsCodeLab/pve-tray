@@ -13,6 +13,19 @@ struct Envelope {
 }
 
 #[derive(Debug, Deserialize)]
+struct ConfigEnvelope {
+    data: GuestConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct GuestConfig {
+    description: Option<String>,
+}
+
+/// Descriptions rarely change, so the per-guest config is refetched this often.
+const DESCRIPTION_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Deserialize)]
 struct Resource {
     #[serde(rename = "type")]
     kind: String,
@@ -76,6 +89,8 @@ pub struct Guest {
     pub maxdisk: f64,
     /// `None` on the first poll or after a counter reset.
     pub rates: Option<Rates>,
+    /// The "Notes" text set on the guest in the PVE web UI.
+    pub description: Option<String>,
 }
 
 impl Guest {
@@ -137,9 +152,11 @@ impl Counters {
 
 pub struct Client {
     agent: ureq::Agent,
-    url: String,
+    base: String,
     auth: String,
     prev: Mutex<Option<(Instant, HashMap<u64, Counters>)>>,
+    /// Per-guest description with the time it was fetched.
+    descriptions: Mutex<HashMap<u64, (Instant, Option<String>)>>,
 }
 
 impl Client {
@@ -152,19 +169,45 @@ impl Client {
             .into();
         Self {
             agent,
-            url: format!(
-                "https://{}:{}/api2/json/cluster/resources",
-                cfg.host, cfg.port
-            ),
+            base: format!("https://{}:{}/api2/json", cfg.host, cfg.port),
             auth: format!("PVEAPIToken={}={}", cfg.token_id, cfg.token_secret),
             prev: Mutex::new(None),
+            descriptions: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Guest description from `/nodes/{node}/{kind}/{vmid}/config`. A failed fetch
+    /// keeps the previous value and retries after the TTL.
+    fn description(&self, node: &str, kind: &str, vmid: u64) -> Option<String> {
+        let mut cache = self.descriptions.lock().ok()?;
+        if let Some((fetched, d)) = cache.get(&vmid) {
+            if fetched.elapsed() < DESCRIPTION_TTL {
+                return d.clone();
+            }
+        }
+        let fetched: Result<ConfigEnvelope, String> = self
+            .agent
+            .get(format!("{}/nodes/{node}/{kind}/{vmid}/config", self.base))
+            .header("Authorization", &self.auth)
+            .call()
+            .map_err(|e| e.to_string())
+            .and_then(|mut r| r.body_mut().read_json().map_err(|e| e.to_string()));
+        let value = match fetched {
+            Ok(env) => env
+                .data
+                .description
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            Err(_) => cache.get(&vmid).and_then(|(_, d)| d.clone()),
+        };
+        cache.insert(vmid, (Instant::now(), value.clone()));
+        value
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, String> {
         let env: Envelope = self
             .agent
-            .get(&self.url)
+            .get(format!("{}/cluster/resources", self.base))
             .header("Authorization", &self.auth)
             .call()
             .map_err(|e| e.to_string())?
@@ -211,6 +254,8 @@ impl Client {
                         None
                     };
                     counters.insert(vmid, cur);
+                    let description =
+                        self.description(r.node.as_deref().unwrap_or(""), &r.kind, vmid);
                     guests.push(Guest {
                         vmid,
                         name: r.name.unwrap_or_else(|| "?".into()),
@@ -223,6 +268,7 @@ impl Client {
                         maxmem: r.maxmem.unwrap_or(0.0),
                         disk: r.disk.unwrap_or(0.0),
                         maxdisk: r.maxdisk.unwrap_or(0.0),
+                        description,
                         rates,
                     });
                 }

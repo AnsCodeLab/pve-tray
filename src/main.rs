@@ -96,10 +96,34 @@ fn guest_line(g: &Guest) -> String {
     }
 }
 
+/// Greedy word wrap so a long description does not stretch the menu.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for para in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut cur = String::new();
+        for word in para.split_whitespace() {
+            if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > width {
+                lines.push(std::mem::take(&mut cur));
+            }
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(word);
+        }
+        lines.push(cur);
+    }
+    lines
+}
+
 /// Top-level menu entry for a guest, with its details in a submenu.
 fn guest_entry(g: &Guest) -> MenuItem<PveTray> {
     let kind = if g.kind == "lxc" { "LXC container" } else { "QEMU VM" };
     let mut d = vec![info(format!("{kind}  ID {}", g.vmid))];
+
+    if let Some(desc) = &g.description {
+        d.extend(wrap(desc, 56).into_iter().map(info));
+        d.push(MenuItem::Separator);
+    }
 
     if g.running {
         d.push(info(format!("Status  running, up {}", fmt_uptime(g.uptime))));
